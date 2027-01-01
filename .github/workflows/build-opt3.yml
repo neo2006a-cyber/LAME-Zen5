@@ -1,36 +1,74 @@
-name: Build LAME 4.1 Opt3 x64
+name: LAME-Zen5 Windows x64
 on:
   push:
     branches: [main]
-    paths:
-      - 'build-opt3.ps1'
-      - 'lame-4.1.tar.gz'
-      - '.github/workflows/build-opt3.yml'
+    tags: ['v*.*.*']
   workflow_dispatch:
+
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-2025-vs2026
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Compile EXE and DLL
         shell: pwsh
         run: ./build-opt3.ps1
-      - name: Archive binaries and license notices
+      - name: Include license notices and source
         shell: pwsh
-        run: Compress-Archive -Path dist/* -DestinationPath LAME-4.1-Opt3-x64.zip
-      - uses: actions/upload-artifact@v4
+        run: |
+          Compress-Archive -Path dist/* -DestinationPath LAME-4.1-Opt3-x64.zip
+          Copy-Item LAME-4.1-Opt3-x64.zip, lame-4.1.tar.gz dist/
+      - name: Upload Windows files
+        uses: actions/upload-artifact@v6
         with:
-          name: LAME-4.1-Opt3-x64
+          name: LAME-Zen5-Windows-x64
           path: dist/
           if-no-files-found: error
-      - name: Publish release
-        shell: pwsh
+          retention-days: 30
+
+  release:
+    needs: build
+    # Bootstrap v4.1.0 only on the migration push from the previous main tip.
+    # All subsequent releases require a version tag.
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.ref == 'refs/heads/main' && github.event.before == '08e06010109c1f4f7a0327498dabe904b1d0e0e3'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: LAME-Zen5-Windows-x64
+          path: dist
+      - name: Publish Windows release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $tag = "v4.1-opt3-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          gh release create $tag dist/lame.exe dist/lame_enc.dll LAME-4.1-Opt3-x64.zip lame-4.1.tar.gz --target $env:GITHUB_SHA --title "LAME 4.1 Opt3 x64 AVX-512" --notes "MSVC Release build for AVX-512 capable Windows x64 CPUs. No runtime benchmark or audio equivalence test performed. Source and license notices included."
-          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
+          set -euo pipefail
+          cd dist
+          for f in lame.exe lame_enc.dll LAME-4.1-Opt3-x64.zip lame-4.1.tar.gz; do test -s "$f"; done
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then tag=v4.1.0; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          sha256sum lame.exe lame_enc.dll LAME-4.1-Opt3-x64.zip lame-4.1.tar.gz > SHA256SUMS.txt
+          title="LAME-Zen5 $tag"
+          options=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then options+=(--verify-tag); fi
+          gh release create "$tag" lame.exe lame_enc.dll LAME-4.1-Opt3-x64.zip lame-4.1.tar.gz SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "$title" "${options[@]}" \
+            --notes "LAME 4.1 Opt3, Windows x64, AVX-512 required. ZIP includes licenses. No runtime benchmark or audio equivalence test performed."
